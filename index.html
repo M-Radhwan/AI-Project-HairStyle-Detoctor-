@@ -1,0 +1,269 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hairstyle Checker</title>
+<style>
+  *{box-sizing:border-box}
+  body{margin:0;font-family:system-ui,sans-serif;background:#111827;color:#f9fafb}
+  main{max-width:640px;margin:auto;padding:16px}
+  h1{font-size:1.4rem;margin:4px 0 12px}
+  .row{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0}
+  button,.btn{flex:1;min-width:130px;padding:12px;border:0;border-radius:10px;background:#374151;color:#fff;font:inherit;text-align:center;cursor:pointer}
+  button.active{background:#2563eb}
+  button:disabled{opacity:.5}
+  #stage{border:6px solid #374151;border-radius:14px;overflow:hidden;background:#000;min-height:220px}
+  canvas{display:block;width:100%}
+  #verdict{font-size:1.6rem;font-weight:800;text-align:center;padding:16px;border-radius:12px;background:#374151;margin-top:10px}
+  .good{background:#15803d!important}
+  .bad{background:#b91c1c!important}
+  #stage.good{border-color:#22c55e}
+  #stage.bad{border-color:#ef4444}
+  #reason,#status,small{color:#d1d5db;text-align:center;display:block;margin:8px 0}
+  label{display:block;margin:10px 0;font-size:.9rem}
+  input[type=range]{width:100%}
+</style>
+</head>
+<body>
+<main>
+  <h1>Hairstyle Checker</h1>
+  <div class="row">
+    <button id="frontBtn" class="active">1. Front (forehead)</button>
+    <button id="backBtn">2. Back (neck)</button>
+  </div>
+  <div id="stage"><canvas id="view"></canvas></div>
+  <div id="verdict">WAITING</div>
+  <span id="reason">Start the camera or choose a photo.</span>
+  <div class="row">
+    <button id="camBtn">Allow / start camera</button>
+    <button id="flipBtn" disabled>Switch camera</button>
+    <label class="btn" style="margin:0">Take / upload photo
+      <input id="file" type="file" accept="image/*" hidden disabled>
+    </label>
+  </div>
+  <div id="overall" class="row"></div>
+  <span id="status">Loading AI models (needs internet)…</span>
+  <details>
+    <summary>Adjust strictness</summary>
+    <label>Forehead: max hair allowed <b id="fVal"></b>
+      <input id="fLimit" type="range" min="3" max="60" value="15"></label>
+    <label>Back: minimum bare neck below hair (% of head width) <b id="nVal"></b>
+      <input id="nLimit" type="range" min="5" max="60" value="20"></label>
+  </details>
+  <small>Purple = detected hair. Use good light and a plain background. For the back view, ask a friend to take it, with head upright and collar low. Images stay on your device.</small>
+</main>
+
+<script type="module">
+// RULES-START
+const HAIR = 1, BODY = 2, FACE = 3;
+
+// Fraction of the forehead area that is hair. pts = face landmarks (0..1).
+function foreheadHair(mask, w, h, pts) {
+  const P = i => ({ x: pts[i].x * w, y: pts[i].y * h });
+  const L = P(105), R = P(334), top = P(10), chin = P(152);
+  const mid = { x: (L.x + R.x) / 2, y: (L.y + R.y) / 2 };
+  const len = Math.hypot(top.x - chin.x, top.y - chin.y);
+  const up = { x: (top.x - chin.x) / len, y: (top.y - chin.y) / len };
+  const height = (top.x - mid.x) * up.x + (top.y - mid.y) * up.y;
+  let hair = 0, total = 0; const dots = [];
+  for (let i = 0; i <= 30; i++) for (let j = 0; j <= 15; j++) {
+    const u = i / 30, v = 0.15 + 0.6 * j / 15;
+    const x = Math.round(L.x + u * (R.x - L.x) + up.x * height * v);
+    const y = Math.round(L.y + u * (R.y - L.y) + up.y * height * v);
+    if (x < 0 || y < 0 || x >= w || y >= h) continue;
+    total++; if (mask[y * w + x] === HAIR) hair++;
+    dots.push([x, y]);
+  }
+  return { ratio: total ? hair / total : 0, total, dots };
+}
+
+// Bare neck visible under the hair, relative to head width.
+function neckGap(mask, w, h) {
+  let top = -1, bottom = -1, count = 0;
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) if (mask[y * w + x] === HAIR) {
+    if (top < 0) top = y; bottom = y; count++;
+  }
+  if (count < w * h * 0.01) return null;
+  // head width and centre from the upper part of the hair
+  let width = 0, centre = 0;
+  for (let y = top; y <= top + (bottom - top) * 0.5; y++) {
+    let a = -1, b = -1;
+    for (let x = 0; x < w; x++) if (mask[y * w + x] === HAIR) { if (a < 0) a = x; b = x; }
+    if (a >= 0 && b - a + 1 > width) { width = b - a + 1; centre = (a + b) / 2; }
+  }
+  const gaps = [], ends = [];
+  for (let x = Math.round(centre - width * 0.15); x <= centre + width * 0.15; x++) {
+    if (x < 0 || x >= w) continue;
+    let end = -1;
+    for (let y = bottom; y >= top; y--) if (mask[y * w + x] === HAIR) { end = y; break; }
+    if (end < 0) continue;
+    let skin = 0, miss = 0;
+    for (let y = end + 1; y < h && miss <= 3; y++) {
+      const c = mask[y * w + x];
+      if (c === BODY || c === FACE) { skin++; miss = 0; } else miss++;
+    }
+    gaps.push(skin); ends.push(end);
+  }
+  if (!gaps.length) return null;
+  const median = a => a.sort((p, q) => p - q)[a.length >> 1];
+  return { ratio: median(gaps) / width, end: median(ends), centre, width };
+}
+// RULES-END
+
+import("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs").then(init).catch(fail);
+
+const $ = id => document.getElementById(id);
+const view = $("view"), ctx = view.getContext("2d");
+const video = document.createElement("video"); video.playsInline = true; video.muted = true;
+const frame = document.createElement("canvas"), fctx = frame.getContext("2d");
+const tint = document.createElement("canvas");
+let segmenter, faces, mode = "front", stream = null, facing = "user", photo = null, history = [], timer;
+const saved = { front: null, back: null };
+
+function fail(e) { console.error(e); $("status").textContent = "Could not load. Check internet and open in Chrome, Edge or Safari. " + e.message; }
+
+async function init({ FilesetResolver, ImageSegmenter, FaceLandmarker }) {
+  const files = await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm");
+  const base = "https://storage.googleapis.com/mediapipe-models/";
+  segmenter = await ImageSegmenter.createFromOptions(files, {
+    baseOptions: { modelAssetPath: base + "image_segmenter/selfie_multiclass_256x256/float32/latest/selfie_multiclass_256x256.tflite" },
+    runningMode: "IMAGE", outputCategoryMask: true, outputConfidenceMasks: false });
+  faces = await FaceLandmarker.createFromOptions(files, {
+    baseOptions: { modelAssetPath: base + "face_landmarker/face_landmarker/float16/1/face_landmarker.task" },
+    runningMode: "IMAGE", numFaces: 1 });
+  $("file").disabled = false;
+  $("status").textContent = "Ready ✔";
+}
+
+function show(state, title, reason) {
+  $("verdict").textContent = title; $("reason").textContent = reason;
+  $("verdict").className = $("stage").className = state;
+}
+
+function analyse(source, sw, sh, live) {
+  const s = Math.min(1, 640 / Math.max(sw, sh));
+  frame.width = Math.round(sw * s); frame.height = Math.round(sh * s);
+  fctx.drawImage(source, 0, 0, frame.width, frame.height);
+  const result = segmenter.segment(frame);
+  const m = result.categoryMask, w = m.width, h = m.height, mask = m.getAsUint8Array().slice();
+  result.close();
+
+  view.width = frame.width; view.height = frame.height; ctx.drawImage(frame, 0, 0);
+  tint.width = w; tint.height = h;
+  const img = new ImageData(w, h);
+  for (let i = 0; i < mask.length; i++) if (mask[i] === HAIR) img.data.set([168, 85, 247, 120], i * 4);
+  tint.getContext("2d").putImageData(img, 0, 0);
+  ctx.drawImage(tint, 0, 0, view.width, view.height);
+
+  const face = faces.detect(frame).faceLandmarks[0];
+  let ok, reason;
+  if (mode === "front") {
+    if (!face) return unsure("No face found. Look straight at the camera.");
+    const r = foreheadHair(mask, w, h, face);
+    if (r.total < 200) return unsure("Fit your whole forehead in the picture.");
+    ok = r.ratio * 100 <= +$("fLimit").value;
+    ctx.fillStyle = ok ? "#22c55e" : "#ef4444";
+    for (const [x, y] of r.dots) ctx.fillRect(x * view.width / w, y * view.height / h, 2, 2);
+    reason = (ok ? "Forehead is clear" : "Hair is covering the forehead") + ` (${Math.round(r.ratio * 100)}% hair).`;
+  } else {
+    if (face) return unsure("Face detected. Turn around and show the back of your head.");
+    const r = neckGap(mask, w, h);
+    if (!r) return unsure("Can't see the head. Show the back of head, neck and shoulders.");
+    ok = r.ratio * 100 >= +$("nLimit").value;
+    ctx.strokeStyle = ok ? "#22c55e" : "#ef4444"; ctx.lineWidth = 5; ctx.beginPath();
+    const y = r.end * view.height / h, k = view.width / w;
+    ctx.moveTo((r.centre - r.width / 2) * k, y); ctx.lineTo((r.centre + r.width / 2) * k, y); ctx.stroke();
+    reason = (ok ? "Neck is clear" : "Hair is too long on the neck") + ` (bare neck ${Math.round(r.ratio * 100)}%).`;
+  }
+  // on live video, take the majority of the last 5 frames to stop flicker
+  if (live) {
+    history.push(ok); if (history.length > 5) history.shift();
+    if (history.length < 3) return show("", "CHECKING…", "Hold still.");
+    const majority = history.filter(Boolean).length > history.length / 2;
+    if (majority !== ok) return;
+  }
+  show(ok ? "good" : "bad", ok ? "✔ CORRECT STYLE" : "✖ INCORRECT STYLE", reason);
+  saved[mode] = ok; overall();
+}
+
+function unsure(msg) { history = []; show("", "CAN'T CHECK", msg); }
+
+function overall() {
+  const box = $("overall"); box.innerHTML = "";
+  const { front, back } = saved;
+  const el = document.createElement("button");
+  if (front === false || back === false) { el.className = "bad"; el.textContent = "Overall: INCORRECT STYLE"; }
+  else if (front && back) { el.className = "good"; el.textContent = "Overall: CORRECT STYLE"; }
+  else el.textContent = "Overall: check " + (front === null ? "front" : "back") + " too";
+  el.onclick = () => { saved.front = saved.back = null; history = []; box.innerHTML = ""; };
+  el.title = "Tap to reset for the next person";
+  box.append(el);
+}
+
+function loop() {
+  if (!stream) return;
+  try {
+    if (video.videoWidth && faces) analyse(video, video.videoWidth, video.videoHeight, true);
+    else if (video.videoWidth) { // show the camera while the AI is still loading
+      view.width = video.videoWidth; view.height = video.videoHeight; ctx.drawImage(video, 0, 0);
+      show("", "LOADING AI…", "Camera is on. Checking starts when the AI is ready.");
+    }
+  } catch (e) { fail(e); }
+  timer = setTimeout(loop, 150);
+}
+
+function stop() {
+  clearTimeout(timer); stream?.getTracks().forEach(t => t.stop()); stream = null;
+  view.style.transform = ""; $("camBtn").textContent = "Allow / start camera"; $("flipBtn").disabled = true;
+}
+
+async function start() {
+  stop(); photo = null; history = [];
+  if (!navigator.mediaDevices?.getUserMedia)
+    return show("", "CAMERA BLOCKED HERE", "This way of opening the file can't use the camera. Open it from an https:// link in Chrome.");
+  show("", "ALLOW CAMERA", "Tap Allow when Chrome asks.");
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: facing } });
+    video.srcObject = stream; await video.play();
+    view.style.transform = facing === "user" ? "scaleX(-1)" : "";
+    $("camBtn").textContent = "Stop camera"; $("flipBtn").disabled = false;
+    loop();
+  } catch (e) {
+    stop();
+    const help = {
+      NotAllowedError: "Camera is blocked. Tap the icon left of the address bar, set Camera to Allow, then reload. Also check that your device lets Chrome use the camera.",
+      NotFoundError: "No camera was found on this device.",
+      NotReadableError: "Another app is using the camera. Close it and try again."
+    };
+    show("", "NO CAMERA", (help[e.name] || "Camera failed.") + " (" + e.name + ")");
+  }
+}
+
+$("camBtn").onclick = () => stream ? stop() : start();
+$("flipBtn").onclick = () => { facing = facing === "user" ? "environment" : "user"; start(); };
+$("file").onchange = e => {
+  const f = e.target.files[0]; if (!f) return; stop();
+  const img = new Image();
+  img.onload = () => { photo = img; analyse(img, img.naturalWidth, img.naturalHeight, false); URL.revokeObjectURL(img.src); };
+  img.onerror = () => show("", "CAN'T READ PHOTO", "Try a JPG or PNG.");
+  img.src = URL.createObjectURL(f); e.target.value = "";
+};
+function setMode(m) {
+  mode = m; history = []; photo = null;
+  $("frontBtn").classList.toggle("active", m === "front");
+  $("backBtn").classList.toggle("active", m === "back");
+  if (!stream) ctx.clearRect(0, 0, view.width, view.height);
+  show("", "WAITING", m === "front" ? "Face the camera." : "Show the back of your head and neck.");
+}
+$("frontBtn").onclick = () => setMode("front");
+$("backBtn").onclick = () => setMode("back");
+function sliders() {
+  $("fVal").textContent = $("fLimit").value + "%"; $("nVal").textContent = $("nLimit").value + "%";
+  if (photo) analyse(photo, photo.naturalWidth, photo.naturalHeight, false);
+}
+$("fLimit").oninput = $("nLimit").oninput = sliders; sliders();
+start(); // ask for camera permission as soon as the page opens
+</script>
+</body>
+</html>
